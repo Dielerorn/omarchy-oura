@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 1,
+  "id": "dielerorn.oura",
+  "name": "Oura Ring",
+  "version": "1.0.0",
+  "author": "Austin Larson",
+  "license": "MIT",
+  "repository": "https://github.com/Dielerorn/omarchy-oura",
+  "description": "Oura Ring 4 metrics in the Omarchy bar and popout panel — configurable bar readouts, Readiness, Sleep stages & HRV, Activity & workouts, Heart Rate, Stress, Resilience, Cardiovascular Age, VO2 Max, SpO2, and Ring Battery via Oura Cloud API v2.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Oura Ring",
+    "description": "Pick and reorder which Oura Ring 4 metrics appear in your bar, and open the full Readiness, Sleep, Activity, Vitals, and Ring dashboard.",
+    "category": "Health",
+    "aliases": [
+      "oura",
+      "oura-ring"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "barMetrics": [
+        "readiness",
+        "sleep",
+        "activity"
+      ],
+      "showIcon": true,
+      "barStyle": "icons",
+      "barSeparator": "space",
+      "colorUrgentScores": true,
+      "lowScoreThreshold": 70,
+      "lowBatteryThreshold": 20,
+      "lowBatteryNotify": true,
+      "autoSync": true,
+      "refreshIntervalMin": 20,
+      "tempUnit": "C",
+      "distanceUnit": "km",
+      "panelWidth": 450,
+      "demoMode": false
+    },
+    "schema": [
+      {
+        "key": "showIcon",
+        "type": "boolean",
+        "label": "Show Oura ring icon in bar",
+        "defaultValue": true,
+        "description": "Display the ring icon ahead of your chosen bar metrics. Always shown when no metrics are selected."
+      },
+      {
+        "key": "barStyle",
+        "type": "enum",
+        "label": "Bar readout style",
+        "options": [
+          "icons",
+          "compact",
+          "labeled"
+        ],
+        "defaultValue": "icons",
+        "description": "How metrics are formatted in the bar: Nerd Font icons, ultra-compact codes, or short text labels."
+      },
+      {
+        "key": "barSeparator",
+        "type": "enum",
+        "label": "Bar item separator",
+        "options": [
+          "space",
+          "dot",
+          "pipe"
+        ],
+        "defaultValue": "space",
+        "description": "Divider drawn between metrics when more than one is enabled."
+      },
+      {
+        "key": "colorUrgentScores",
+        "type": "boolean",
+        "label": "Highlight low scores & low battery",
+        "defaultValue": true,
+        "description": "Tint scores below your low-score threshold or battery below the low-battery threshold with the theme's urgent color."
+      },
+      {
+        "key": "lowScoreThreshold",
+        "type": "integer",
+        "label": "Low score threshold",
+        "min": 40,
+        "max": 85,
+        "step": 5,
+        "defaultValue": 70,
+        "description": "Readiness, Sleep, or Activity scores below this value highlight in the bar."
+      },
+      {
+        "key": "lowBatteryThreshold",
+        "type": "integer",
+        "label": "Low ring battery threshold (%)",
+        "min": 5,
+        "max": 50,
+        "step": 5,
+        "defaultValue": 20,
+        "description": "Highlight ring battery in the bar and optionally send a desktop alert below this level."
+      },
+      {
+        "key": "lowBatteryNotify",
+        "type": "boolean",
+        "label": "Notify on low ring battery",
+        "defaultValue": true,
+        "description": "Send a desktop notification once per charge cycle when ring battery drops below the threshold."
+      },
+      {
+        "key": "autoSync",
+        "type": "boolean",
+        "label": "Periodic background sync",
+        "defaultValue": true,
+        "description": "Periodically fetch updates over HTTPS from api.ouraring.com. Disable for manual refresh only."
+      },
+      {
+        "key": "refreshIntervalMin",
+        "type": "integer",
+        "label": "Sync interval (minutes)",
+        "min": 5,
+        "max": 120,
+        "step": 5,
+        "defaultValue": 20,
+        "description": "How often to poll Oura Cloud API v2 when periodic background sync is enabled."
+      },
+      {
+        "key": "tempUnit",
+        "type": "enum",
+        "label": "Temperature unit",
+        "options": [
+          "C",
+          "F"
+        ],
+        "defaultValue": "C",
+        "description": "Display skin temperature deviations in Celsius or Fahrenheit."
+      },
+      {
+        "key": "distanceUnit",
+        "type": "enum",
+        "label": "Distance unit",
+        "options": [
+          "km",
+          "mi"
+        ],
+        "defaultValue": "km",
+        "description": "Display walking and workout distances in kilometers or miles."
+      },
+      {
+        "key": "panelWidth",
+        "type": "integer",
+        "label": "Panel width",
+        "min": 360,
+        "max": 560,
+        "step": 10,
+        "defaultValue": 450,
+        "description": "Popout panel width in Omarchy spacing units."
+      },
+      {
+        "key": "demoMode",
+        "type": "boolean",
+        "label": "Demo data mode",
+        "defaultValue": false,
+        "description": "Display realistic Oura Ring 4 sample metrics so you can preview the dashboard and configure your bar before connecting OAuth."
+      }
+    ]
+  },
+  "keepLoaded": true
+}
