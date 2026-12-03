@@ -48,7 +48,11 @@ DEFAULT_SCOPES = (
 DEFAULT_REDIRECT_PORT = 8742
 DEFAULT_REDIRECT_URI = f"http://localhost:{DEFAULT_REDIRECT_PORT}/callback"
 
-HTTP_TIMEOUT_SEC = 15
+HTTP_TIMEOUT_SEC = 15.0
+HTTP_TOTAL_DEADLINE_SEC = 20.0
+HTTP_ERROR_BODY_DEADLINE_SEC = 5.0
+TOKEN_REFRESH_DEADLINE_SEC = 15.0
+LOCK_WAIT_DEADLINE_SEC = 20.0
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MiB hard response ceiling
 MAX_COLLECTION_ITEMS = 500
 MAX_SERIES_POINTS = 360
@@ -85,43 +89,230 @@ def snapshot_path() -> Path:
     return cache_dir() / "snapshot.json"
 
 
-def ensure_private_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path, 0o700)
-    except OSError:
-        pass
+def _open_private_dir_fd(path: Path, *, create: bool) -> int | None:
+    """Open `path` as a verified, non-symlink, user-owned 0700 directory fd.
 
-
-def atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
-    ensure_private_dir(path.parent)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
-    except Exception:
+    Fails closed if `path` is a symlink, not owned by the current user, or if
+    restricting permissions to 0700 fails.
+    """
+    parent = path.parent
+    if create:
+        if not parent.exists():
+            parent.mkdir(parents=True, exist_ok=True)
         try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
             pass
+    try:
+        dir_fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if not create:
+            return None
+        raise ApiError("insecure_storage", f"Private directory missing: {path.name}")
+    except OSError as exc:
+        raise ApiError(
+            "insecure_storage",
+            f"Refusing insecure or linked directory ({path.name}): {exc.strerror or exc}",
+        )
+
+    try:
+        st = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise ApiError("insecure_storage", f"Storage path is not a directory: {path.name}")
+        if st.st_uid != os.geteuid():
+            raise ApiError("insecure_storage", f"Storage directory not owned by current user: {path.name}")
+        if (st.st_mode & 0o777) != 0o700:
+            os.fchmod(dir_fd, 0o700)
+            st = os.fstat(dir_fd)
+        if (st.st_mode & 0o077) != 0:
+            raise ApiError("insecure_storage", f"Failed to lock down permissions on {path.name}")
+        return dir_fd
+    except Exception:
+        os.close(dir_fd)
         raise
 
 
-def read_json_file(path: Path) -> dict[str, Any] | None:
+def ensure_private_dir(path: Path) -> None:
+    dir_fd = _open_private_dir_fd(path, create=True)
+    if dir_fd is not None:
+        os.close(dir_fd)
+
+
+def _verify_private_regular_fd(
+    fd: int,
+    name: str,
+    *,
+    enforce_mode: int | None = None,
+    max_bytes: int | None = None,
+) -> os.stat_result:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise ApiError("insecure_storage", f"Refusing non-regular storage file: {name}")
+    if st.st_nlink != 1:
+        raise ApiError("insecure_storage", f"Refusing hard-linked storage file: {name}")
+    if st.st_uid != os.geteuid():
+        raise ApiError("insecure_storage", f"Storage file not owned by current user: {name}")
+    if enforce_mode is not None:
+        if (st.st_mode & 0o777) != enforce_mode:
+            os.fchmod(fd, enforce_mode)
+            st = os.fstat(fd)
+    if (st.st_mode & 0o077) != 0:
+        raise ApiError("insecure_storage", f"Refusing overly permissive storage file: {name}")
+    if max_bytes is not None and st.st_size > max_bytes:
+        raise ApiError("invalid_response", f"Storage file exceeds size limit: {name}")
+    return st
+
+
+def atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
+    if (mode & 0o077) != 0:
+        raise ValueError("Refusing group/world permissions for private file")
+    dir_fd = _open_private_dir_fd(path.parent, create=True)
+    assert dir_fd is not None
+    tmp_name = f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(payload) > MAX_RESPONSE_BYTES:
+        os.close(dir_fd)
+        raise ApiError("invalid_response", "Serialized payload exceeds size limit")
+
+    fd: int | None = None
+    tmp_created = False
     try:
-        raw = path.read_bytes()
-        if len(raw) > MAX_RESPONSE_BYTES:
-            return None
-        parsed = json.loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else None
-    except (OSError, ValueError, UnicodeDecodeError):
+        # Reject existing destination if it is a symlink, hard link, non-regular, or wrong owner.
+        try:
+            dst_st = os.lstat(path.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            dst_st = None
+        if dst_st is not None:
+            if stat.S_ISLNK(dst_st.st_mode) or not stat.S_ISREG(dst_st.st_mode):
+                raise ApiError("insecure_storage", f"Refusing to overwrite linked or non-regular file: {path.name}")
+            if dst_st.st_nlink != 1:
+                raise ApiError("insecure_storage", f"Refusing to overwrite hard-linked file: {path.name}")
+            if dst_st.st_uid != os.geteuid():
+                raise ApiError("insecure_storage", f"Refusing to overwrite file not owned by current user: {path.name}")
+
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            mode,
+            dir_fd=dir_fd,
+        )
+        tmp_created = True
+        _verify_private_regular_fd(fd, tmp_name, enforce_mode=mode)
+
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("Short write to storage file")
+            written += n
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+
+        os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_created = False
+    except ApiError:
+        raise
+    except OSError as exc:
+        raise ApiError("storage_error", f"Failed writing {path.name}: {exc.strerror or exc}")
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_created:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def read_json_file(path: Path, *, max_bytes: int = MAX_RESPONSE_BYTES) -> dict[str, Any] | None:
+    dir_fd = _open_private_dir_fd(path.parent, create=False)
+    if dir_fd is None:
         return None
+    fd: int | None = None
+    try:
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ApiError(
+                "insecure_storage",
+                f"Refusing linked or unreadable storage file ({path.name}): {exc.strerror or exc}",
+            )
+
+        _verify_private_regular_fd(fd, path.name, max_bytes=max_bytes)
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = (max_bytes + 1) - total
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ApiError("invalid_response", f"Storage file exceeds size limit: {path.name}")
+            chunks.append(chunk)
+
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def _open_private_lock(path: Path) -> tuple[int, int]:
+    """Open private directory + lock file without following links; enforce 0600."""
+    dir_fd = _open_private_dir_fd(path.parent, create=True)
+    assert dir_fd is not None
+    fd: int | None = None
+    try:
+        try:
+            fd = os.open(
+                path.name,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=dir_fd,
+            )
+        except OSError as exc:
+            raise ApiError(
+                "insecure_storage",
+                f"Refusing linked or unreadable lock file ({path.name}): {exc.strerror or exc}",
+            )
+        _verify_private_regular_fd(fd, path.name, enforce_mode=0o600)
+        return dir_fd, fd
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+        raise
+
+
+def _acquire_flock_bounded(fd: int, timeout_sec: float = LOCK_WAIT_DEADLINE_SEC) -> None:
+    deadline = time.monotonic() + max(0.1, timeout_sec)
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise ApiError("timeout", "Timed out waiting for Oura token lock")
+            time.sleep(0.05)
 
 
 def sanitize_text(value: Any, max_len: int = MAX_STRING_LEN) -> str:
@@ -193,7 +384,13 @@ def downsample_list(items: list[Any], limit: int = MAX_SERIES_POINTS) -> list[An
 
 def validate_https_url(url: str) -> None:
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_HTTPS_HOSTS:
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname not in ALLOWED_HTTPS_HOSTS
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in (None, 443)
+    ):
         raise ValueError(f"Refusing request to disallowed URL host: {parsed.hostname}")
 
 
@@ -210,16 +407,51 @@ def validate_redirect_uri(uri: str) -> str:
     return f"http://{parsed.hostname}:{port}{path}"
 
 
-def read_bounded_response(resp: Any, limit: int = MAX_RESPONSE_BYTES) -> bytes:
+def _set_response_socket_timeout(resp: Any, timeout_sec: float) -> None:
+    """Tighten underlying socket timeout on urllib HTTPResponse / HTTPError."""
+    timeout = max(0.05, float(timeout_sec))
+    seen: set[int] = set()
+    candidates = [resp]
+    while candidates:
+        obj = candidates.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        settimeout = getattr(obj, "settimeout", None)
+        if callable(settimeout):
+            try:
+                settimeout(timeout)
+            except OSError:
+                pass
+        for attr in ("fp", "raw", "_sock", "sock"):
+            child = getattr(obj, attr, None)
+            if child is not None:
+                candidates.append(child)
+
+
+def read_bounded_response(
+    resp: Any,
+    limit: int = MAX_RESPONSE_BYTES,
+    *,
+    deadline: float | None = None,
+) -> bytes:
     chunks: list[bytes] = []
     total = 0
     while True:
-        chunk = resp.read(65536)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Total HTTP request deadline exceeded")
+            _set_response_socket_timeout(resp, remaining)
+        read_size = min(65536, (limit + 1) - total)
+        chunk = resp.read(read_size)
         if not chunk:
             break
         total += len(chunk)
         if total > limit:
             raise ValueError("Response exceeded size limit")
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("Total HTTP request deadline exceeded")
         chunks.append(chunk)
     return b"".join(chunks)
 
@@ -232,14 +464,38 @@ class ApiError(Exception):
         self.status = status
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Unconditionally block HTTP redirects so Bearer tokens never leave approved origins."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise ApiError(
+            "redirect_blocked",
+            f"Refusing HTTP {int(code)} redirect from Oura API",
+            int(code),
+        )
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def http_json(
     url: str,
     *,
     method: str = "GET",
     headers: dict[str, str] | None = None,
     form_data: dict[str, str] | None = None,
+    total_deadline_sec: float = HTTP_TOTAL_DEADLINE_SEC,
 ) -> dict[str, Any]:
     validate_https_url(url)
+    deadline = time.monotonic() + max(0.05, float(total_deadline_sec))
     req_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -249,17 +505,23 @@ def http_json(
         req_headers["Content-Type"] = "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
-            raw = read_bounded_response(resp)
+        connect_timeout = min(HTTP_TIMEOUT_SEC, max(0.1, deadline - time.monotonic()))
+        with _NO_REDIRECT_OPENER.open(req, timeout=connect_timeout) as resp:
+            raw = read_bounded_response(resp, limit=MAX_RESPONSE_BYTES, deadline=deadline)
             parsed = json.loads(raw.decode("utf-8"))
             if not isinstance(parsed, dict):
                 raise ApiError("invalid_response", "Unexpected non-object API payload")
             return parsed
+    except ApiError:
+        raise
     except urllib.error.HTTPError as exc:
         status = int(exc.code)
         detail = ""
         try:
-            err_body = read_bounded_response(exc, limit=8192).decode("utf-8", errors="replace")
+            err_deadline = min(deadline, time.monotonic() + HTTP_ERROR_BODY_DEADLINE_SEC)
+            err_body = read_bounded_response(
+                exc, limit=8192, deadline=err_deadline
+            ).decode("utf-8", errors="replace")
             err_json = json.loads(err_body)
             if isinstance(err_json, dict):
                 detail = sanitize_text(
@@ -271,6 +533,11 @@ def http_json(
                 )
         except Exception:
             pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         if status == 401:
             raise ApiError("unauthorized", detail or "Oura access token expired or revoked", status)
         if status == 403:
@@ -284,10 +551,12 @@ def http_json(
         if status == 404:
             raise ApiError("not_found", detail or "Endpoint not found", status)
         raise ApiError("http_error", detail or f"HTTP {status} from Oura API", status)
-    except urllib.error.URLError as exc:
-        raise ApiError("network_error", sanitize_text(f"Network error: {exc.reason}", 160))
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):
         raise ApiError("timeout", "Request to Oura API timed out")
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            raise ApiError("timeout", "Request to Oura API timed out")
+        raise ApiError("network_error", sanitize_text(f"Network error: {exc.reason}", 160))
     except ValueError as exc:
         raise ApiError("invalid_response", sanitize_text(str(exc), 160))
 
@@ -340,27 +609,38 @@ def refresh_access_token(creds: dict[str, str], tokens: dict[str, Any]) -> dict[
             "client_id": creds["client_id"],
             "client_secret": creds["client_secret"],
         },
+        total_deadline_sec=TOKEN_REFRESH_DEADLINE_SEC,
     )
     return save_token_response(payload, existing=tokens)
 
 
 def ensure_valid_token(force_refresh: bool = False) -> str:
-    ensure_private_dir(config_dir())
-    with open(lock_path(), "a+", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
-            creds = load_credentials()
-            tokens = load_tokens()
+    dir_fd, lock_fd = _open_private_lock(lock_path())
+    locked = False
+    try:
+        _acquire_flock_bounded(lock_fd, timeout_sec=LOCK_WAIT_DEADLINE_SEC)
+        locked = True
+        creds = load_credentials()
+        tokens = load_tokens()
+        access = str(tokens.get("access_token") or "").strip()
+        expires_at = clamp_int(tokens.get("expires_at"), lo=0) or 0
+        if not access:
+            raise ApiError("not_authenticated", "Not signed in to Oura")
+        if force_refresh or time.time() >= (expires_at - 120):
+            tokens = refresh_access_token(creds, tokens)
             access = str(tokens.get("access_token") or "").strip()
-            expires_at = clamp_int(tokens.get("expires_at"), lo=0) or 0
-            if not access:
-                raise ApiError("not_authenticated", "Not signed in to Oura")
-            if force_refresh or time.time() >= (expires_at - 120):
-                tokens = refresh_access_token(creds, tokens)
-                access = str(tokens.get("access_token") or "").strip()
-            return access
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        return access
+    finally:
+        if locked:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        os.close(dir_fd)
 
 
 def fetch_collection(
@@ -997,14 +1277,21 @@ def sync_data(days: int = 7, sandbox: bool = False) -> dict[str, Any]:
             ("personal_info", None, True),
         ]
         results: dict[str, Any] = {}
+        sync_deadline = time.monotonic() + (HTTP_TOTAL_DEADLINE_SEC * 2.5)
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             future_map = {
                 pool.submit(fetch_collection, base_url, ep, token, params, optional=opt): ep
                 for ep, params, opt in jobs
             }
-            for fut in concurrent.futures.as_completed(future_map):
-                ep = future_map[fut]
-                results[ep] = fut.result()
+            try:
+                remaining = max(0.5, sync_deadline - time.monotonic())
+                for fut in concurrent.futures.as_completed(future_map, timeout=remaining):
+                    ep = future_map[fut]
+                    results[ep] = fut.result()
+            except concurrent.futures.TimeoutError:
+                for fut in future_map:
+                    fut.cancel()
+                raise ApiError("timeout", "Oura sync exceeded total time limit")
         return results
 
     token = ensure_valid_token(force_refresh=False)
@@ -1433,6 +1720,7 @@ def run_oauth_flow(timeout_sec: int = 180) -> dict[str, Any]:
             "client_id": creds["client_id"],
             "client_secret": creds["client_secret"],
         },
+        total_deadline_sec=TOKEN_REFRESH_DEADLINE_SEC,
     )
     save_token_response(payload)
     return {"ok": True, "authenticated": True}
@@ -1477,13 +1765,26 @@ def cmd_configure_stdin() -> dict[str, Any]:
     return {"ok": True, "configured": True, "clientId": cid, "redirectUri": ruri}
 
 
+def _unlink_private_file(path: Path) -> None:
+    dir_fd = _open_private_dir_fd(path.parent, create=False)
+    if dir_fd is None:
+        return
+    try:
+        try:
+            st = os.lstat(path.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise ApiError("insecure_storage", f"Refusing to remove linked or non-owned file: {path.name}")
+        os.unlink(path.name, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def cmd_logout(clear_cache: bool = True) -> dict[str, Any]:
     for p in (tokens_path(), snapshot_path() if clear_cache else None):
         if p is not None:
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _unlink_private_file(p)
     return {"ok": True, "authenticated": False}
 
 

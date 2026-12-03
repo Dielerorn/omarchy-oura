@@ -13,16 +13,22 @@ Covers:
 
 from __future__ import annotations
 
+import fcntl
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 HELPER_PATH = PLUGIN_DIR / "bin" / "oura-helper"
@@ -167,6 +173,174 @@ class HelperSafetyAndParsingTests(unittest.TestCase):
             self.assertTrue(out["ok"])
             cred_file = Path(tmp) / "omarchy-oura" / "credentials.json"
             self.assertEqual(cred_file.stat().st_mode & 0o777, 0o600)
+
+    def test_https_url_rejects_userinfo_and_nonstandard_port(self):
+        with self.assertRaises(ValueError):
+            HELPER.validate_https_url("https://user:pass@api.ouraring.com/v2/usercollection/daily_sleep")
+        with self.assertRaises(ValueError):
+            HELPER.validate_https_url("https://api.ouraring.com:8443/v2/usercollection/daily_sleep")
+
+    def test_redirect_handler_blocks_redirects_without_forwarding_credentials(self):
+        handler = HELPER._NoRedirectHandler()
+        req = urllib.request.Request(
+            "https://api.ouraring.com/v2/usercollection/daily_sleep",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        with self.assertRaises(HELPER.ApiError) as ctx:
+            handler.redirect_request(
+                req,
+                io.BytesIO(b""),
+                302,
+                "Found",
+                {"Location": "https://evil.example/steal"},
+                "https://evil.example/steal",
+            )
+        self.assertEqual(ctx.exception.code, "redirect_blocked")
+        self.assertEqual(ctx.exception.status, 302)
+
+    def test_storage_rejects_symlink_dir_symlink_file_hardlink_and_bad_perms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Symlinked storage directory is rejected on read and write
+            real_dir = root / "real"
+            real_dir.mkdir(mode=0o700)
+            link_dir = root / "linked"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(HELPER.ApiError):
+                HELPER.atomic_write_json(link_dir / "tokens.json", {"access_token": "abc"})
+            with self.assertRaises(HELPER.ApiError):
+                HELPER.read_json_file(link_dir / "tokens.json")
+
+            # 2. Symlinked file inside private directory is rejected
+            priv = root / "priv"
+            HELPER.ensure_private_dir(priv)
+            outside = root / "outside.json"
+            outside.write_text('{"access_token":"x"}', encoding="utf-8")
+            os.chmod(outside, 0o600)
+            (priv / "tokens.json").symlink_to(outside)
+            with self.assertRaises(HELPER.ApiError):
+                HELPER.read_json_file(priv / "tokens.json")
+            with self.assertRaises(HELPER.ApiError):
+                HELPER.atomic_write_json(priv / "tokens.json", {"access_token": "y"})
+            (priv / "tokens.json").unlink()
+
+            # 3. Hard-linked file is rejected
+            target = priv / "creds.json"
+            HELPER.atomic_write_json(target, {"client_id": "a"})
+            hard = root / "hardlink.json"
+            os.link(target, hard)
+            with self.assertRaises(HELPER.ApiError):
+                HELPER.read_json_file(target)
+            with self.assertRaises(HELPER.ApiError):
+                HELPER.atomic_write_json(target, {"client_id": "b"})
+            hard.unlink()
+
+            # 4. Overly permissive file (0644) is rejected on read
+            os.chmod(target, 0o644)
+            with self.assertRaises(HELPER.ApiError):
+                HELPER.read_json_file(target)
+
+            # 5. Oversized file is rejected before loading into memory
+            os.chmod(target, 0o600)
+            target.write_bytes(b"{" + (b" " * 2048) + b"}")
+            with self.assertRaises(HELPER.ApiError):
+                HELPER.read_json_file(target, max_bytes=128)
+
+            # 6. Lock file refuses symlink and enforces 0600
+            (priv / ".oura.lock").symlink_to(outside)
+            with self.assertRaises(HELPER.ApiError):
+                HELPER._open_private_lock(priv / ".oura.lock")
+            (priv / ".oura.lock").unlink()
+            dfd, lfd = HELPER._open_private_lock(priv / ".oura.lock")
+            try:
+                self.assertEqual(os.fstat(lfd).st_mode & 0o777, 0o600)
+            finally:
+                os.close(lfd)
+                os.close(dfd)
+
+    def test_ensure_private_dir_fails_closed_when_chmod_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            priv = Path(tmp) / "priv"
+            priv.mkdir(mode=0o755)
+            with mock.patch("os.fchmod", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    HELPER.ensure_private_dir(priv)
+
+    def test_total_deadline_stops_trickle_success_and_error_responses(self):
+        class TrickleResponse:
+            def __init__(self, chunk: bytes = b"x", delay: float = 0.06):
+                self._chunk = chunk
+                self._delay = delay
+                self.timeouts: list[float] = []
+                self.closed = False
+
+            def settimeout(self, t: float) -> None:
+                self.timeouts.append(t)
+
+            def read(self, n: int = -1) -> bytes:
+                time.sleep(self._delay)
+                return self._chunk[: max(1, min(n, len(self._chunk)))]
+
+            def close(self) -> None:
+                self.closed = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        # Trickle success response exceeds total deadline
+        trickle = TrickleResponse()
+        with mock.patch.object(HELPER._NO_REDIRECT_OPENER, "open", return_value=trickle):
+            t0 = time.monotonic()
+            with self.assertRaises(HELPER.ApiError) as ctx:
+                HELPER.http_json(
+                    "https://api.ouraring.com/v2/usercollection/daily_sleep",
+                    total_deadline_sec=0.18,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.code, "timeout")
+            self.assertLess(elapsed, 0.8)
+            self.assertTrue(len(trickle.timeouts) >= 1)
+
+        # Trickle HTTPError body is also bounded by total deadline and closed
+        err_stream = TrickleResponse()
+        http_err = urllib.error.HTTPError(
+            "https://api.ouraring.com/v2/usercollection/daily_sleep",
+            500,
+            "Internal Server Error",
+            {},
+            err_stream,
+        )
+        with mock.patch.object(HELPER._NO_REDIRECT_OPENER, "open", side_effect=http_err):
+            t0 = time.monotonic()
+            with self.assertRaises(HELPER.ApiError) as ctx:
+                HELPER.http_json(
+                    "https://api.ouraring.com/v2/usercollection/daily_sleep",
+                    total_deadline_sec=0.18,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ctx.exception.code, "http_error")
+            self.assertLess(elapsed, 0.8)
+            self.assertTrue(err_stream.closed)
+
+    def test_lock_wait_times_out_when_lock_is_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            priv = Path(tmp) / "priv"
+            dfd1, fd1 = HELPER._open_private_lock(priv / ".oura.lock")
+            dfd2, fd2 = HELPER._open_private_lock(priv / ".oura.lock")
+            try:
+                fcntl.flock(fd1, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(HELPER.ApiError) as ctx:
+                    HELPER._acquire_flock_bounded(fd2, timeout_sec=0.15)
+                self.assertEqual(ctx.exception.code, "timeout")
+            finally:
+                fcntl.flock(fd1, fcntl.LOCK_UN)
+                os.close(fd1)
+                os.close(dfd1)
+                os.close(fd2)
+                os.close(dfd2)
 
 
 class QmlSafetyAndI18nTests(unittest.TestCase):
