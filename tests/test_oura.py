@@ -16,17 +16,16 @@ from __future__ import annotations
 import fcntl
 import importlib.machinery
 import importlib.util
-import io
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -180,23 +179,79 @@ class HelperSafetyAndParsingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             HELPER.validate_https_url("https://api.ouraring.com:8443/v2/usercollection/daily_sleep")
 
-    def test_redirect_handler_blocks_redirects_without_forwarding_credentials(self):
-        handler = HELPER._NoRedirectHandler()
-        req = urllib.request.Request(
-            "https://api.ouraring.com/v2/usercollection/daily_sleep",
-            headers={"Authorization": "Bearer secret-token"},
-        )
+    def _start_tcp_responder(self, handler):
+        srv = socket.create_server(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+
+        def run():
+            try:
+                srv.settimeout(2.0)
+                conn, _ = srv.accept()
+                try:
+                    conn.settimeout(1.0)
+                    try:
+                        conn.recv(4096)
+                    except OSError:
+                        pass
+                    handler(conn)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return port
+
+    def test_redirect_blocked_without_forwarding_credentials(self):
+        seen = []
+
+        def send_redirect(conn):
+            seen.append(True)
+            conn.sendall(
+                b"HTTP/1.1 302 Found\r\n"
+                b"Location: https://evil.example/steal\r\n"
+                b"Content-Length: 0\r\n\r\n"
+            )
+
+        port = self._start_tcp_responder(send_redirect)
         with self.assertRaises(HELPER.ApiError) as ctx:
-            handler.redirect_request(
-                req,
-                io.BytesIO(b""),
-                302,
-                "Found",
-                {"Location": "https://evil.example/steal"},
-                "https://evil.example/steal",
+            HELPER.http_json(
+                f"http://127.0.0.1:{port}/v2/usercollection/daily_sleep",
+                headers={"Authorization": "Bearer secret-token"},
+                total_deadline_sec=2.0,
+                _conn_factory=HELPER._DeadlineHTTPConnection,
             )
         self.assertEqual(ctx.exception.code, "redirect_blocked")
         self.assertEqual(ctx.exception.status, 302)
+        self.assertEqual(len(seen), 1)
+
+    def test_large_connection_close_json_response_reads_cleanly(self):
+        payload = json.dumps({"data": [{"v": "x" * 100} for _ in range(400)]}).encode("utf-8")
+
+        def send_large(conn):
+            conn.sendall(
+                (
+                    f"HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Connection: close\r\n"
+                    f"Content-Length: {len(payload)}\r\n\r\n"
+                ).encode("ascii")
+            )
+            for i in range(0, len(payload), 4096):
+                conn.sendall(payload[i : i + 4096])
+
+        port = self._start_tcp_responder(send_large)
+        res = HELPER.http_json(
+            f"http://127.0.0.1:{port}/large",
+            total_deadline_sec=3.0,
+            _conn_factory=HELPER._DeadlineHTTPConnection,
+        )
+        self.assertEqual(len(res["data"]), 400)
 
     def test_storage_rejects_symlink_dir_symlink_file_hardlink_and_bad_perms(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -266,64 +321,91 @@ class HelperSafetyAndParsingTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     HELPER.ensure_private_dir(priv)
 
-    def test_total_deadline_stops_trickle_success_and_error_responses(self):
-        class TrickleResponse:
-            def __init__(self, chunk: bytes = b"x", delay: float = 0.06):
-                self._chunk = chunk
-                self._delay = delay
-                self.timeouts: list[float] = []
-                self.closed = False
+    def test_total_deadline_interrupts_slowloris_headers_body_and_errors(self):
+        # 1. Slowloris header drip (1 byte every 25ms)
+        def drip_headers(conn):
+            payload = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+            for b in payload:
+                conn.sendall(bytes([b]))
+                time.sleep(0.025)
 
-            def settimeout(self, t: float) -> None:
-                self.timeouts.append(t)
+        port1 = self._start_tcp_responder(drip_headers)
+        t0 = time.monotonic()
+        with self.assertRaises(HELPER.ApiError) as ctx1:
+            HELPER.http_json(
+                f"http://127.0.0.1:{port1}/headers",
+                total_deadline_sec=0.18,
+                _conn_factory=HELPER._DeadlineHTTPConnection,
+            )
+        self.assertEqual(ctx1.exception.code, "timeout")
+        self.assertLess(time.monotonic() - t0, 0.7)
 
-            def read(self, n: int = -1) -> bytes:
-                time.sleep(self._delay)
-                return self._chunk[: max(1, min(n, len(self._chunk)))]
+        # 2. Slowloris 200 body drip (single buffered read cannot stall past deadline)
+        def drip_body(conn):
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4000\r\n\r\n")
+            for _ in range(4000):
+                conn.sendall(b" ")
+                time.sleep(0.025)
 
-            def close(self) -> None:
-                self.closed = True
+        port2 = self._start_tcp_responder(drip_body)
+        t0 = time.monotonic()
+        with self.assertRaises(HELPER.ApiError) as ctx2:
+            HELPER.http_json(
+                f"http://127.0.0.1:{port2}/body",
+                total_deadline_sec=0.18,
+                _conn_factory=HELPER._DeadlineHTTPConnection,
+            )
+        self.assertEqual(ctx2.exception.code, "timeout")
+        self.assertLess(time.monotonic() - t0, 0.7)
 
-            def __enter__(self):
-                return self
+        # 3. Slowloris 500 error body drip is also cut off within deadline
+        def drip_error_body(conn):
+            conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4000\r\n\r\n")
+            for _ in range(4000):
+                conn.sendall(b"x")
+                time.sleep(0.025)
 
-            def __exit__(self, *args):
-                self.close()
+        port3 = self._start_tcp_responder(drip_error_body)
+        t0 = time.monotonic()
+        with self.assertRaises(HELPER.ApiError) as ctx3:
+            HELPER.http_json(
+                f"http://127.0.0.1:{port3}/err",
+                total_deadline_sec=0.18,
+                _conn_factory=HELPER._DeadlineHTTPConnection,
+            )
+        self.assertIn(ctx3.exception.code, ("http_error", "timeout"))
+        self.assertLess(time.monotonic() - t0, 0.7)
 
-        # Trickle success response exceeds total deadline
-        trickle = TrickleResponse()
-        with mock.patch.object(HELPER._NO_REDIRECT_OPENER, "open", return_value=trickle):
-            t0 = time.monotonic()
-            with self.assertRaises(HELPER.ApiError) as ctx:
-                HELPER.http_json(
-                    "https://api.ouraring.com/v2/usercollection/daily_sleep",
-                    total_deadline_sec=0.18,
-                )
-            elapsed = time.monotonic() - t0
-            self.assertEqual(ctx.exception.code, "timeout")
-            self.assertLess(elapsed, 0.8)
-            self.assertTrue(len(trickle.timeouts) >= 1)
+    def test_sync_executor_returns_immediately_on_timeout_without_waiting(self):
+        # Even if a worker keeps making slow progress for 5s, _run_jobs_with_deadline
+        # aborts connections and exits without blocking in pool.shutdown(wait=True).
+        aborted_flag = threading.Event()
 
-        # Trickle HTTPError body is also bounded by total deadline and closed
-        err_stream = TrickleResponse()
-        http_err = urllib.error.HTTPError(
-            "https://api.ouraring.com/v2/usercollection/daily_sleep",
-            500,
-            "Internal Server Error",
-            {},
-            err_stream,
-        )
-        with mock.patch.object(HELPER._NO_REDIRECT_OPENER, "open", side_effect=http_err):
-            t0 = time.monotonic()
-            with self.assertRaises(HELPER.ApiError) as ctx:
-                HELPER.http_json(
-                    "https://api.ouraring.com/v2/usercollection/daily_sleep",
-                    total_deadline_sec=0.18,
-                )
-            elapsed = time.monotonic() - t0
-            self.assertEqual(ctx.exception.code, "http_error")
-            self.assertLess(elapsed, 0.8)
-            self.assertTrue(err_stream.closed)
+        def slow_worker(ep, params, opt, dl, abort_ev, reg):
+            class DummyConn:
+                def abort(self):
+                    aborted_flag.set()
+
+            c = DummyConn()
+            reg.register(c)
+            try:
+                abort_ev.wait(timeout=5.0)
+                time.sleep(0.5)  # simulates residual worker teardown after abort
+                return {"data": []}
+            finally:
+                reg.unregister(c)
+
+        t0 = time.monotonic()
+        with self.assertRaises(HELPER.ApiError) as ctx:
+            HELPER._run_jobs_with_deadline(
+                [("daily_sleep", None, False), ("daily_readiness", None, False)],
+                slow_worker,
+                total_deadline_sec=0.15,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(ctx.exception.code, "timeout")
+        self.assertTrue(aborted_flag.is_set())
+        self.assertLess(elapsed, 0.45)
 
     def test_lock_wait_times_out_when_lock_is_held(self):
         with tempfile.TemporaryDirectory() as tmp:
